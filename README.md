@@ -3,8 +3,8 @@ Boiler Heating Element Control (manual recharge), a simple HA automation solutio
 
 The Smartfox control is annoying with its opaque documentation and unreliable functionality. Since I never want to be in a situation again where there's no hot water for showering, I built an automation in HA that ensures you can have hot showers every day. Especially during the dark lull (winter)...
 
-**Version:** 1.1.0
-**Date:** 2026-11-24
+**Version:** 1.2.0
+**Date:** 2026-12-01
 
 This automation supplements PV surplus heating within a weekly schedule, up to the configured amount of energy per heating day.
 
@@ -13,8 +13,10 @@ This automation supplements PV surplus heating within a weekly schedule, up to t
 - **Time control:** Via a Home Assistant schedule. 
 - **Dynamic kWh top-up:** Every 5 minutes, a newly calculated target power, rounded to whole percent (1–100 %).
 - **Minimum temperature:** Independent of the schedule and kWh target, heats at 50 % when the temperature drops below the minimum, until minimum temperature + 3 K is reached. A value of 0 disables this feature.
-- **Priority:** Minimum temperature takes precedence over kWh top-up. 
+- **Off mode:** Top-up and minimum-temperature heating are blocked when the boiler is switched off. 
+- **Priority:** Off mode takes precedence over minimum temperature, which takes precedence over kWh top-up.
 - **Operating mode:** Manual during top-up, then back to PV automatic mode.
+  
 
 ### Installation
 

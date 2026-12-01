@@ -18,7 +18,7 @@ blueprint:
       heats at 50 % when the temperature drops below the minimum, until
       minimum temperature + 3 K is reached. A value of 0 disables this feature.
     - **Off mode:** Top-up and minimum-temperature heating are blocked when
-      the boiler is switched off. Invalid mode readings block all writes.
+      the boiler is switched off. 
     - **Priority:** Off mode takes precedence over minimum temperature,
       which takes precedence over kWh top-up.
     - **Operating mode:** Manual during top-up, then back to PV automatic mode.
