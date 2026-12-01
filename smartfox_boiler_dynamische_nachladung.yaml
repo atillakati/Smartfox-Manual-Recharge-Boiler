@@ -3,8 +3,8 @@ blueprint:
   description: |
     ## Dynamic, Time-Controlled Boiler Top-Up Heating
 
-    **Version:** 1.1.0
-    **Date:** 2026-11-24
+    **Version:** 1.2.0
+    **Date:** 2026-12-01
 
     This automation supplements PV surplus heating within a weekly
     schedule, up to the configured amount of energy per heating day.
@@ -17,7 +17,10 @@ blueprint:
     - **Minimum temperature:** Independent of the schedule and kWh target,
       heats at 50 % when the temperature drops below the minimum, until
       minimum temperature + 3 K is reached. A value of 0 disables this feature.
-    - **Priority:** Minimum temperature takes precedence over kWh top-up.
+    - **Off mode:** Top-up and minimum-temperature heating are blocked when
+      the boiler is switched off. Invalid mode readings block all writes.
+    - **Priority:** Off mode takes precedence over minimum temperature,
+      which takes precedence over kWh top-up.
     - **Operating mode:** Manual during top-up, then back to PV automatic mode.
 
     ### Notes
@@ -31,6 +34,7 @@ blueprint:
 
     ### Changelog
 
+    - **1.2.0:** Boiler off-mode interlock and mode sensor input.
     - **1.1.0:** Optional minimum temperature with 3 K hysteresis,
       additional temperature sensor and state helper.
     - **1.0.0:** Schedule, dynamic kWh top-up, Modbus control.
@@ -65,6 +69,16 @@ blueprint:
         entity:
           filter:
             - domain: switch
+
+    boiler_modus_sensor:
+      name: SMARTFOX Boiler-Modus
+      description: Tatsächlicher Betriebsmodus (0/AUS, 1/Manuell, 2/Automatik).
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+            - domain: select
+            - domain: input_select
 
     ziel_kwh:
       name: Energieziel pro Heiztag
@@ -173,6 +187,7 @@ triggers:
 
 actions:
   - variables:
+      boiler_modus_entity: !input boiler_modus_sensor
       zeitplan_entity: !input zeitplan
       energie_entity: !input energie_sensor
       helfer_entity: !input nachladung_helfer
@@ -181,6 +196,32 @@ actions:
       minimum: !input mindesttemperatur
       ziel: !input ziel_kwh
       nennleistung: !input nennleistung_kw
+
+  # PRIORITÄT 0: Bewusst ausgeschalteten Boiler nicht einschalten.
+  - variables:
+      boiler_modus: "{{ states(boiler_modus_entity) | trim | lower }}"
+
+  - if:
+      - condition: template
+        value_template: >-
+          {{ boiler_modus in ['aus', 'off']
+             or (is_number(boiler_modus) and (boiler_modus | float) == 0) }}
+    then:
+      - action: input_boolean.turn_off
+        target:
+          entity_id:
+            - !input nachladung_helfer
+            - !input mindesttemperatur_helfer
+      - stop: "Boiler-Modus AUS – keine Nachladung und keine Modbus-Schreibzugriffe."
+
+  # Bei unbekanntem Betriebsmodus keine Änderungen am Boiler vornehmen.
+  - if:
+      - condition: template
+        value_template: >-
+          {{ not (boiler_modus in ['manuell', 'manual', 'automatik', 'auto', 'automatic']
+                  or (is_number(boiler_modus) and (boiler_modus | float) in [1, 2])) }}
+    then:
+      - stop: "Boiler-Modus ungültig – keine Modbus-Schreibzugriffe."
 
   - variables:
       zaehler_gueltig: "{{ is_number(states(energie_entity)) }}"
