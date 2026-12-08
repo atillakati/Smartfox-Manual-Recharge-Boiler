@@ -3,8 +3,8 @@ blueprint:
   description: |
     ## Dynamic, Time-Controlled Boiler Top-Up Heating
 
-    **Version:** 1.2.0
-    **Date:** 2026-12-01
+    **Version:** 1.3.0
+    **Date:** 2026-12-08
 
     This automation supplements PV surplus heating within a weekly
     schedule, up to the configured amount of energy per heating day.
@@ -12,10 +12,14 @@ blueprint:
     ### Features
 
     - **Time control:** Via a Home Assistant schedule.
-    - **Dynamic kWh top-up:** Every 5 minutes, a newly calculated target
-      power, rounded to whole percent (1–100 %).
+    - **Dynamic kWh top-up:** Uses measured energy and remaining time to
+      calculate the target power in whole percent.
+    - **Temperature limit:** Set the boiler's cutoff temperature (default
+      58 °C). Power tapers from 5 °C below that temperature, pauses at
+      2 °C below it with 0 % in manual mode, and resumes at or below
+      3 °C below it. Temperature changes apply immediately to both heating modes.
     - **Minimum temperature:** Independent of the schedule and kWh target,
-      heats at 50 % when the temperature drops below the minimum, until
+      requests 50 % when the temperature drops below the minimum, until
       minimum temperature + 3 K is reached. A value of 0 disables this feature.
     - **Off mode:** Top-up and minimum-temperature heating are blocked when
       the boiler is switched off. 
@@ -25,15 +29,19 @@ blueprint:
 
     ### Notes
 
-    A second input_boolean helper is required for the 3 K hysteresis.
-    The device's own temperature limit always takes precedence.
-    If the minimum temperature is enabled and the temperature sensor is
-    invalid, any active manual top-up is stopped.
+    Use a temperature sensor reporting in °C and an input_number helper
+    with range 0–100 and step 1 to remember the last power setting and
+    temperature pause. The input_boolean helpers track manual control and
+    the separate 3 K minimum-temperature hysteresis.
+    Invalid temperature data or settings end active manual top-up and
+    return control to PV automatic mode. The device's own temperature
+    limit always takes precedence.
     A device-side safety/fallback mechanism is recommended in case of a
     Home Assistant or Modbus outage.
 
     ### Changelog
-
+    
+    - **1.3.0:** Temperature-based power limit and 0 % pause with hysteresis.
     - **1.2.0:** Boiler off-mode interlock and mode sensor input.
     - **1.1.0:** Optional minimum temperature with 3 K hysteresis,
       additional temperature sensor and state helper.
@@ -104,17 +112,36 @@ blueprint:
           mode: box
 
     temperatur_sensor:
-      name: Temperatursensor für die Mindesttemperatur
-      description: Auch bei deaktivierter Mindesttemperatur auswählbar.
+      name: Boiler-Temperatursensor
+      description: Messwert in °C für die Leistungsbegrenzung und die optionale Mindesttemperatur.
       selector:
         entity:
           filter:
             - domain: sensor
               device_class: temperature
 
+    maximale_kesseltemperatur:
+      name: Maximale Kesseltemperatur
+      description: Temperatur, bei der SMARTFOX abschaltet. Drosselung 5 °C darunter, Heizpause 2 °C darunter, Wiederanlauf 3 °C darunter.
+      default: 58.0
+      selector:
+        number:
+          min: 5
+          step: 0.5
+          unit_of_measurement: "°C"
+          mode: box
+
+    leistung_helfer:
+      name: Helfer – Letzte manuelle Soll-Leistung
+      description: Separater input_number mit Minimum 0, Maximum 100 und Schrittweite 1. Während der Nachladung speichert 0 % die Temperaturpause.
+      selector:
+        entity:
+          filter:
+            - domain: input_number
+
     mindesttemperatur:
       name: Mindesttemperatur (0 = deaktiviert)
-      description: Unterhalb dieses Werts 50 % heizen; Ende bei Mindestwert + 3 K.
+      description: Unterhalb dieses Werts 50 % anfordern. Ende bei Mindestwert + 3 K. Die Temperaturbegrenzung hat Vorrang.
       default: 0
       selector:
         number:
@@ -151,7 +178,7 @@ blueprint:
 
     register_leistung:
       name: Modbus-Adresse manuelle Soll-Leistung
-      description: "Home-Assistant-Adresse, bei dir 42561 (1–100 %)."
+      description: "Home-Assistant-Adresse, bei dir 42561 (0–100 %)."
       default: 42561
       selector:
         number:
@@ -193,6 +220,8 @@ actions:
       helfer_entity: !input nachladung_helfer
       temperatur_entity: !input temperatur_sensor
       min_helfer_entity: !input mindesttemperatur_helfer
+      leistung_helfer_entity: !input leistung_helfer
+      kesselmaximum: !input maximale_kesseltemperatur
       minimum: !input mindesttemperatur
       ziel: !input ziel_kwh
       nennleistung: !input nennleistung_kw
@@ -225,14 +254,15 @@ actions:
 
   - variables:
       zaehler_gueltig: "{{ is_number(states(energie_entity)) }}"
-      verbrauch_kwh: "{{ states(energie_entity) | float(0) }}"
       rest_kwh: >-
         {{ [(ziel | float(4)) - (states(energie_entity) | float(0)), 0] | max }}
       endzeit_ts: "{{ as_timestamp(state_attr(zeitplan_entity, 'next_event'), 0) }}"
       temp_gueltig: "{{ is_number(states(temperatur_entity)) }}"
       temperatur: "{{ states(temperatur_entity) | float(0) }}"
       min_funktion_aktiv: "{{ (minimum | float(0)) > 0 }}"
-      min_vorher_aktiv: "{{ is_state(min_helfer_entity, 'on') }}"
+      nachladung_aktiv: "{{ is_state(helfer_entity, 'on') }}"
+      letzte_leistung: "{{ states(leistung_helfer_entity) | float(-1) }}"
+      ausloeser: "{{ trigger.id | default('manuell', true) if trigger is defined else 'manuell' }}"
 
   - variables:
       reststunden: >-
@@ -241,20 +271,6 @@ actions:
         {% else %}
           0
         {% endif %}
-
-  - variables:
-      soll_prozent: >-
-        {% if (reststunden | float(0)) > 0 and (rest_kwh | float(0)) > 0 %}
-          {{ (rest_kwh | float(0)) * 100 /
-             ((nennleistung | float(4.5)) * (reststunden | float(0))) }}
-        {% else %}
-          0
-        {% endif %}
-
-  - variables:
-      prozent_ganz: >-
-        {% set p = soll_prozent | float(0) | round(0) | int %}
-        {{ [[p, 1] | max, 100] | min }}
 
   # Hysterese mit eigenem Helfer speichern:
   # Einschalten: T < Minimum; Ausschalten: T >= Minimum + 3 K.
@@ -290,99 +306,95 @@ actions:
                 target:
                   entity_id: !input mindesttemperatur_helfer
 
-  - choose:
-      # PRIORITÄT 1: Mindesttemperatur, unabhängig von Zeitplan/kWh-Ziel.
-      - conditions:
-          - condition: template
-            value_template: >-
-              {{ (min_funktion_aktiv | bool(false))
-                 and (temp_gueltig | bool(false))
-                 and is_state(min_helfer_entity, 'on') }}
-        sequence:
-          # Nur beim Eintritt in den Mindesttemperaturmodus, beim Start
-          # der manuellen Nachladung oder nach HA-Neustart schreiben.
-          - if:
-              - condition: template
-                value_template: >-
-                  {{ not (min_vorher_aktiv | bool(false))
-                     or not is_state(helfer_entity, 'on')
-                     or trigger is not defined
-                     or trigger.id == 'start' }}
-            then:
-              - action: modbus.write_register
-                data:
-                  hub: !input modbus_hub
-                  address: !input register_leistung
-                  value: [50]
+  - variables:
+      mindesttemperatur_noetig: >-
+        {{ (min_funktion_aktiv | bool(false)) and is_state(min_helfer_entity, 'on') }}
+      energie_nachladung_noetig: >-
+        {{ is_state(zeitplan_entity, 'on')
+           and (zaehler_gueltig | bool(false))
+           and (rest_kwh | float(0)) > 0
+           and (reststunden | float(0)) > 0 }}
 
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ not is_state(helfer_entity, 'on')
-                         or trigger is not defined
-                         or trigger.id == 'start' }}
-                then:
-                  - action: modbus.write_register
-                    data:
-                      hub: !input modbus_hub
-                      address: !input register_betriebsart
-                      value: [1]
+  - if:
+      - condition: template
+        value_template: >-
+          {{ (temp_gueltig | bool(false))
+             and 0 <= (letzte_leistung | float(-1)) <= 100
+             and is_number(kesselmaximum) and (kesselmaximum | float) >= 5
+             and ((mindesttemperatur_noetig | bool(false))
+                  or (energie_nachladung_noetig | bool(false))) }}
+    then:
+      - variables:
+          angeforderte_leistung: >-
+            {% if mindesttemperatur_noetig | bool(false) %}
+              50
+            {% else %}
+              {% set prozent = (rest_kwh | float) * 100 /
+                ((nennleistung | float) * (reststunden | float)) %}
+              {{ [[prozent | round(0) | int, 1] | max, 100] | min }}
+            {% endif %}
+          temperatur_limit: >-
+            {% set t = temperatur | float %}
+            {% set maximum = kesselmaximum | float %}
+            {% set drossel = maximum - 5 %}
+            {% set pause = maximum - 2 %}
+            {% set wiederanlauf = pause - 1 %}
+            {% set pausiert = (nachladung_aktiv | bool(false)) and (letzte_leistung | float) == 0 %}
+            {% if t >= pause or (pausiert and t > wiederanlauf) %}
+              0
+            {% elif t <= drossel %}
+              100
+            {% else %}
+              {% set limit = 100 * (pause - t) / (pause - drossel) %}
+              {{ [limit | round(0) | int, 1] | max }}
+            {% endif %}
 
-                  - action: input_boolean.turn_on
-                    target:
-                      entity_id: !input nachladung_helfer
+      - variables:
+          soll_leistung: "{{ [angeforderte_leistung | int, temperatur_limit | int] | min }}"
 
-      # PRIORITÄT 2: bisherige dynamische kWh-Nachladung.
-      - conditions:
-          - condition: template
-            value_template: >-
-              {{ is_state(zeitplan_entity, 'on')
-                 and (zaehler_gueltig | bool(false))
-                 and (verbrauch_kwh | float(0)) < (ziel | float(4))
-                 and (reststunden | float(0)) > 0
-                 and not is_state(min_helfer_entity, 'on')
-                 and (not (min_funktion_aktiv | bool(false))
-                      or (temp_gueltig | bool(false))) }}
-        sequence:
-          # Im laufenden Betrieb nicht bei jeder Zähler-/Temperaturänderung
-          # neu schreiben. Beim Wechsel aus dem Mindestmodus aber sofort.
-          - if:
-              - condition: template
-                value_template: >-
-                  {{ not is_state(helfer_entity, 'on')
-                     or (min_vorher_aktiv | bool(false))
-                     or trigger is not defined
-                     or trigger.id in ['zyklus', 'zeitplan', 'start'] }}
-            then:
-              - action: modbus.write_register
-                data:
-                  hub: !input modbus_hub
-                  address: !input register_leistung
-                  value:
-                    - "{{ prozent_ganz | int }}"
-
-              - if:
-                  - condition: template
-                    value_template: >-
-                      {{ not is_state(helfer_entity, 'on')
-                         or trigger is not defined
-                         or trigger.id == 'start' }}
-                then:
-                  - action: modbus.write_register
-                    data:
-                      hub: !input modbus_hub
-                      address: !input register_betriebsart
-                      value: [1]
-
-                  - action: input_boolean.turn_on
-                    target:
-                      entity_id: !input nachladung_helfer
-
-    # Keine Nachladung erforderlich oder Sensordaten ungültig.
-    default:
+      # Temperaturänderungen wirken sofort. Der Fünf-Minuten-Takt
+      # sendet den Sollwert auch dann erneut, wenn er gleich bleibt.
       - if:
           - condition: template
-            value_template: "{{ is_state(helfer_entity, 'on') }}"
+            value_template: >-
+              {{ not (nachladung_aktiv | bool(false))
+                 or (soll_leistung | int) != (letzte_leistung | float)
+                 or ausloeser in ['zyklus', 'start', 'manuell'] }}
+        then:
+          - action: modbus.write_register
+            data:
+              hub: !input modbus_hub
+              address: !input register_leistung
+              value:
+                - "{{ soll_leistung | int }}"
+
+          - action: input_number.set_value
+            target:
+              entity_id: !input leistung_helfer
+            data:
+              value: "{{ soll_leistung | int }}"
+
+          - if:
+              - condition: template
+                value_template: >-
+                  {{ not (nachladung_aktiv | bool(false))
+                     or ausloeser in ['start', 'manuell'] }}
+            then:
+              - action: modbus.write_register
+                data:
+                  hub: !input modbus_hub
+                  address: !input register_betriebsart
+                  value: [1]
+
+              - action: input_boolean.turn_on
+                target:
+                  entity_id: !input nachladung_helfer
+
+    # Ohne Heizbedarf oder bei ungültigen Daten übernimmt die PV-Automatik.
+    else:
+      - if:
+          - condition: template
+            value_template: "{{ nachladung_aktiv | bool(false) }}"
         then:
           - action: switch.turn_on
             target:
