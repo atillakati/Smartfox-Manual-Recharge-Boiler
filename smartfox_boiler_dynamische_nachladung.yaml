@@ -3,8 +3,8 @@ blueprint:
   description: |
     ## Dynamic, Time-Controlled Boiler Top-Up Heating
 
-    **Version:** 1.3.0
-    **Date:** 2026-12-08
+    **Version:** 1.4.0
+    **Date:** 2026-12-16
 
     This automation supplements PV surplus heating within a weekly
     schedule, up to the configured amount of energy per heating day.
@@ -14,6 +14,9 @@ blueprint:
     - **Time control:** Via a Home Assistant schedule.
     - **Dynamic kWh top-up:** Uses measured energy and remaining time to
       calculate the target power in whole percent.
+    - **Optional mid-tank sensor:** A valid reading of 45 °C or higher blocks new
+      starts in both heating modes. Missing or invalid readings are ignored.
+      This check does not interrupt active heating or affect the 0 % pause.
     - **Temperature limit:** Set the boiler's cutoff temperature (default
       58 °C). Power tapers from 5 °C below that temperature, pauses at
       2 °C below it with 0 % in manual mode, and resumes at or below
@@ -33,7 +36,7 @@ blueprint:
     with range 0–100 and step 1 to remember the last power setting and
     temperature pause. The input_boolean helpers track manual control and
     the separate 3 K minimum-temperature hysteresis.
-    Invalid temperature data or settings end active manual top-up and
+    Invalid readings from the main boiler sensor or invalid settings end active manual top-up and
     return control to PV automatic mode. The device's own temperature
     limit always takes precedence.
     A device-side safety/fallback mechanism is recommended in case of a
@@ -41,6 +44,7 @@ blueprint:
 
     ### Changelog
     
+    - **1.4.0:** The optional mid-tank sensor blocks new starts at 45 °C or above. Missing or invalid readings are ignored.
     - **1.3.0:** Temperature-based power limit and 0 % pause with hysteresis.
     - **1.2.0:** Boiler off-mode interlock and mode sensor input.
     - **1.1.0:** Optional minimum temperature with 3 K hysteresis,
@@ -114,6 +118,20 @@ blueprint:
     temperatur_sensor:
       name: Boiler-Temperatursensor
       description: Messwert in °C für die Leistungsbegrenzung und die optionale Mindesttemperatur.
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+              device_class: temperature
+
+    mid_temperatur_sensor:
+      name: Mid-Kesseltemperatur (optional)
+      description: >-
+        Temperatursensor in der Kesselmitte (°C). Ab 45 °C starten weder
+        die kWh-Nachladung noch die Mindesttemperatur-Heizung. Ohne Sensor
+        oder ohne gültigen Messwert entfällt diese Prüfung.
+        Laufende Heizphasen bleiben unverändert.
+      default: ""
       selector:
         entity:
           filter:
@@ -218,6 +236,7 @@ actions:
       zeitplan_entity: !input zeitplan
       energie_entity: !input energie_sensor
       helfer_entity: !input nachladung_helfer
+      mid_temperatur_entity: !input mid_temperatur_sensor
       temperatur_entity: !input temperatur_sensor
       min_helfer_entity: !input mindesttemperatur_helfer
       leistung_helfer_entity: !input leistung_helfer
@@ -309,6 +328,9 @@ actions:
   - variables:
       mindesttemperatur_noetig: >-
         {{ (min_funktion_aktiv | bool(false)) and is_state(min_helfer_entity, 'on') }}
+      start_erlaubt: >-
+        {% set mid = states(mid_temperatur_entity) if mid_temperatur_entity else none %}
+        {{ (nachladung_aktiv | bool(false)) or not is_number(mid) or (mid | float) < 45 }}
       energie_nachladung_noetig: >-
         {{ is_state(zeitplan_entity, 'on')
            and (zaehler_gueltig | bool(false))
@@ -319,6 +341,7 @@ actions:
       - condition: template
         value_template: >-
           {{ (temp_gueltig | bool(false))
+             and (start_erlaubt | bool(false))
              and 0 <= (letzte_leistung | float(-1)) <= 100
              and is_number(kesselmaximum) and (kesselmaximum | float) >= 5
              and ((mindesttemperatur_noetig | bool(false))
